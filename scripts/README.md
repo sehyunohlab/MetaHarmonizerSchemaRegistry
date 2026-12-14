@@ -2,7 +2,7 @@
 
 `build_schema_artifacts.R` and `build_schema_artifacts.py` are equivalent
 implementations that turn a MetaHarmonizer schema table (the
-`write.table()`-formatted CSV produced in `intro.qmd`, e.g.
+comma-separated CSV written with `write.csv()` in `get_schema_to_deploy.qmd`, e.g.
 `schema/cbioportal/cbioportal_schema.csv`) into the downstream artifacts the
 ecosystem consumes:
 
@@ -148,3 +148,76 @@ Two narrative walk-throughs of the same checks live in
 [`../vignettes`](../vignettes):
 [`schema_validation.Rmd`](../vignettes/schema_validation.Rmd) (R) and
 [`schema_validation.ipynb`](../vignettes/schema_validation.ipynb) (Python).
+
+## `lint_schema.py` — check schema tables against the conventions
+
+The conventions are described in [docs/target_schema.md](../docs/target_schema.md).
+
+```bash
+python scripts/lint_schema.py                 # every schema/*/*_schema*.csv
+python scripts/lint_schema.py --quiet         # per-file counts only
+python scripts/lint_schema.py PATH --online   # also check roots in OLS4 (network)
+python scripts/lint_schema.py --strict        # warnings fail too
+```
+
+It checks the file format, the header names and order, the closed vocabularies
+(`col.class`, `unique`, `required`, `multiplevalues`, `corpus.type`, and
+`dynamic.enum.property`), the `|` lists, CURIE syntax, how `static.enum` codes
+pair with labels, and the data delimiter (`;` or `<;>`).
+
+- `static_enum` lists should have term IDs; a missing ID is a warning.
+- `custom_enum` lists are non-ontology by design; a term ID there is an error.
+- Retired `corpus.type` tokens (`binary`, `integer`, `numeric`, `character`) are
+  reported together with their replacement.
+
+When `metaharmonizer` is importable (for example with
+`PYTHONPATH=~/OmicsMLRepo/MetaHarmonizer/src`), each table is also parsed with
+`read_schema_table()`. Its warnings are reported, and so is any label list it
+would drop.
+
+Exit status: `0` clean, `1` errors, `2` usage or I/O error.
+
+## `format_schema.R` — keep tables in canonical form
+
+```bash
+Rscript scripts/format_schema.R            # rewrite every schema/*/*_schema*.csv
+Rscript scripts/format_schema.R PATH       # just this table
+Rscript scripts/format_schema.R --check    # exit 1 if any table would change (CI)
+```
+
+It reorders columns to the canonical order, writes empty cells as `NA`, and
+writes the file with `write.csv(row.names = FALSE)`. It never changes a value.
+Run it after editing a table by hand or in a spreadsheet program. Base R only.
+
+## `check_schemas.py` — release checks (what CI runs)
+
+```bash
+python scripts/check_schemas.py                      # meta, parse, artifacts, lint
+python scripts/check_schemas.py --base origin/main   # plus the version check
+python scripts/check_schemas.py --skip-artifacts     # without rebuilding
+```
+
+For every `schema/*/meta.yaml` it checks that:
+
+- `meta.yaml` is complete (`schema`, SemVer `version`, ISO `date`, `tables`,
+  `build`, `lint`);
+- MetaHarmonizer's `read_schema_table()` reads each table (when `metaharmonizer`
+  is importable, for example with `PYTHONPATH=~/OmicsMLRepo/MetaHarmonizer/src`);
+- the committed `.linkml.yaml`, `_target_attrs.csv` and
+  `_target_attrs_allowed_values.json` equal a fresh
+  `build_schema_artifacts.py --no-alias` build, byte for byte;
+- `lint_schema.py` passes. With `lint: report` in `meta.yaml` the errors are
+  only shown; with `lint: blocking` they fail the check;
+- with `--base`: when anything in the schema's directory changed (other than
+  `CHANGELOG.md`/`README.md`), `version` went up and `CHANGELOG.md` has a
+  `## [<version>]` entry.
+
+The builders take the LinkML `version` and `last_updated_on` from `meta.yaml`,
+which is what makes a rebuild byte-identical. Build with the Python builder:
+the R builder (via `OmicsMLRepoCuration::tableToLinkmlSchema`) does not write
+the `scope`, `unit_of`, `value_of`, `separator` and `propagate_study_value` annotations yet, so its cMD
+output differs.
+
+`.github/workflows/schemas.yml` runs `format_schema.R --check` and
+`check_schemas.py` on every pull request and push to `main`. After they pass on
+`main`, it tags each new `<schema>-v<version>` and publishes a GitHub release.

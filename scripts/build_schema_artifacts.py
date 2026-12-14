@@ -80,10 +80,18 @@ def _is_enum_corpus_type(ct) -> bool:
 
 
 def read_schema(path: str) -> pd.DataFrame:
-    """Read the registry's write.table() output: space-separated, quoted."""
+    """Read a registry schema table.
+
+    Schema tables are comma-separated CSV (R ``write.csv()``). Files in the
+    legacy ``write.table()`` layout (space-separated, quoted) are still read,
+    so an un-migrated copy keeps working.
+    """
+    with open(path, encoding="utf-8") as fh:
+        header = fh.readline()
+    sep = "," if re.match(r'^\s*"?[^",]*"?\s*,', header) else " "
     return pd.read_csv(
         path,
-        sep=" ",
+        sep=sep,
         quotechar='"',
         skipinitialspace=True,
         keep_default_na=True,
@@ -102,6 +110,7 @@ def table_to_linkml_schema(
     schema_description: str | None = None,
     class_name: str = "MetadataRecord",
     output_file: str | None = None,
+    last_updated_on: str | None = None,
 ) -> dict:
     schema: dict = {}
     if schema_id is not None:
@@ -109,7 +118,7 @@ def table_to_linkml_schema(
     if schema_name is not None:
         schema["name"] = schema_name
     schema["version"] = schema_version
-    schema["last_updated_on"] = datetime.now().strftime("%Y-%m-%d")
+    schema["last_updated_on"] = last_updated_on or datetime.now().strftime("%Y-%m-%d")
     if schema_description is not None:
         schema["description"] = schema_description
     schema["prefixes"] = {
@@ -192,8 +201,26 @@ def table_to_linkml_schema(
                 }
                 for root in roots
             ]
+            # dynamic.enum.exclude: branches (term and descendants) removed
+            # from the roots -> LinkML `minus`.
+            ex = row.get("dynamic.enum.exclude")
+            excludes = ([] if _isna(ex) else
+                        [x.strip() for x in str(ex).split("|") if x.strip() not in ("", "NA")])
             enum_name = f"{field_name}_enum"
             enum_def: dict = {"include": includes}
+            if excludes:
+                enum_def["minus"] = [
+                    {
+                        "reachable_from": {
+                            "source_ontology": f"obo:{x.split(':')[0].lower()}",
+                            "source_nodes": [x],
+                            "relationship_types": ["rdfs:subClassOf"],
+                            "is_direct": False,
+                            "include_self": True,
+                        }
+                    }
+                    for x in excludes
+                ]
             if enum_name in enums and "permissible_values" in enums[enum_name]:
                 enum_def["permissible_values"] = enums[enum_name]["permissible_values"]
             enums[enum_name] = enum_def
@@ -203,7 +230,40 @@ def table_to_linkml_schema(
                 + ("direct children" if is_direct else "descendants")
                 + " of: "
                 + ", ".join(roots)
+                + (", excluding the branches of: " + ", ".join(excludes) if excludes else "")
             ]
+
+        # Curation-behaviour annotations carried through from the schema table.
+        # `scope` says whether a value describes the study or an individual sample;
+        # `unit.of` marks a slot that carries another slot's unit, `value.of` one
+        # that carries another slot's values (parallel lists, paired by
+        # position), and `separator` the key:value token inside each item. Downstream
+        # consumers (MetaExtractor's make_clean_schema.py) read these instead of
+        # keeping their own hardcoded copies.
+        annotations: dict = {}
+        scope = row.get("scope")
+        if not _isna(scope) and str(scope).strip():
+            annotations["scope"] = str(scope).strip()
+        if _truthy(row.get("propagate.study.value")):
+            annotations["propagate_study_value"] = True
+        unit_of = row.get("unit.of")
+        if not _isna(unit_of) and str(unit_of).strip():
+            token = str(unit_of).strip()
+            if token.upper() in ("TRUE", "FALSE"):
+                # Boolean form: the column only marks *that* a slot is a unit, not
+                # which slot it is the unit of, so it cannot name a target field.
+                if token.upper() == "TRUE":
+                    annotations["is_unit"] = True
+            else:
+                annotations["unit_of"] = token
+        value_of = row.get("value.of")
+        if not _isna(value_of) and str(value_of).strip():
+            annotations["value_of"] = str(value_of).strip()
+        separator = row.get("separator")
+        if not _isna(separator) and str(separator).strip():
+            annotations["separator"] = str(separator).strip()
+        if annotations:
+            slot_def["annotations"] = annotations
 
         slots[field_name] = slot_def
 
@@ -225,13 +285,30 @@ def table_to_linkml_schema(
     return schema
 
 
-def write_linkml(df: pd.DataFrame, outdir: Path, prefix: str) -> Path:
+def read_meta(schema_dir: Path) -> dict:
+    """The schema's ``meta.yaml`` (version, date, ...), or ``{}`` if there is none.
+
+    Its ``version`` and ``date`` become the LinkML ``version`` and
+    ``last_updated_on``, so a rebuild of an unchanged schema is byte-identical.
+    """
+    path = schema_dir / "meta.yaml"
+    if not path.exists():
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def write_linkml(df: pd.DataFrame, outdir: Path, prefix: str,
+                 meta: dict | None = None) -> Path:
+    meta = meta or {}
     out = outdir / f"{prefix}.linkml.yaml"
     class_name = f"{prefix[:1].upper()}{prefix[1:]}Record"
     table_to_linkml_schema(
         df,
         schema_id=f"https://w3id.org/omicsmlrepo/{prefix}",
         schema_name=prefix,
+        schema_version=str(meta.get("version", "1.0.0")),
+        last_updated_on=str(meta["date"]) if meta.get("date") else None,
         schema_description=f"{prefix} schema for the MetaHarmonizer ecosystem",
         class_name=class_name,
         output_file=str(out),
@@ -358,8 +435,11 @@ def main(argv=None) -> int:
 
     print(f"Reading schema: {args.input}", file=sys.stderr)
     df = read_schema(args.input)
+    meta = read_meta(Path(args.input).parent)
+    if meta:
+        print(f"Schema version: {meta.get('version')} ({meta.get('date')})", file=sys.stderr)
 
-    write_linkml(df, outdir, prefix)
+    write_linkml(df, outdir, prefix, meta)
     ta = write_target_attrs(df, outdir, prefix)
     write_allowed_values(df, outdir, prefix)
     if args.no_alias:
